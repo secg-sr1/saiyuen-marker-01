@@ -5,6 +5,59 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 
     <script src="https://aframe.io/releases/1.0.4/aframe.min.js"></script>
+    <script>
+      // Phones rotate camera frames to match how the device is held. AR.js
+      // always asks for a landscape size, so in portrait the browser crops
+      // the frame to fit and the picture looks zoomed in. Re-request the
+      // size with width/height swapped whenever frame and screen disagree.
+      (function () {
+        var md = navigator.mediaDevices;
+        if (!md || !md.getUserMedia) return;
+        var original = md.getUserMedia.bind(md);
+        var ideal = function (v) { return v && typeof v === "object" ? v.ideal : v; };
+        var screenIsPortrait = function () { return screen.height > screen.width; };
+
+        function matchOrientation(track, long, short) {
+          if (!track || !track.applyConstraints || !long || !short) return Promise.resolve();
+          var s = track.getSettings();
+          var portrait = screenIsPortrait();
+          var frameIsPortrait = s.height > s.width;
+          if (s.width !== s.height && frameIsPortrait === portrait) return Promise.resolve();
+          var apply = function (w, h) {
+            return track.applyConstraints({ width: { ideal: w }, height: { ideal: h } });
+          };
+          return apply(portrait ? short : long, portrait ? long : short)
+            .then(function () {
+              // Camera cannot deliver that shape: go back to what we had.
+              var r = track.getSettings();
+              if (r.height > r.width !== portrait) return apply(s.width, s.height);
+            })
+            .catch(function () {});
+        }
+
+        md.getUserMedia = function (constraints) {
+          return original(constraints).then(function (stream) {
+            var video = constraints && constraints.video;
+            var w = video && ideal(video.width);
+            var h = video && ideal(video.height);
+            var track = stream.getVideoTracks()[0];
+            if (!w || !h) return stream;
+            var long = Math.max(w, h);
+            var short = Math.min(w, h);
+            window.addEventListener("orientationchange", function () {
+              setTimeout(function () {
+                matchOrientation(track, long, short).then(function () {
+                  window.dispatchEvent(new Event("resize"));
+                });
+              }, 300);
+            });
+            return matchOrientation(track, long, short).then(function () {
+              return stream;
+            });
+          });
+        };
+      })();
+    </script>
     <script src="https://raw.githack.com/AR-js-org/AR.js/3.4.8/aframe/build/aframe-ar.js"></script>
     <script src="https://raw.githack.com/donmccurdy/aframe-extras/master/dist/aframe-extras.loaders.min.js"></script>
     <script src="https://raw.githack.com/AR-js-org/studio-backend/master/src/modules/marker/tools/gesture-detector.js"></script>
@@ -53,5 +106,47 @@
 
       <a-entity camera></a-entity>
     </a-scene>
+
+    <script>
+      // Add ?debug=1 to the URL to show camera details on screen.
+      if (/[?&]debug=1/.test(location.search)) {
+        var box = document.createElement("pre");
+        box.style.cssText =
+          "position:fixed;left:0;top:0;z-index:99999;margin:0;padding:6px;max-width:100vw;" +
+          "font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.7);white-space:pre-wrap;pointer-events:none";
+        document.body.appendChild(box);
+        var found = 0, lost = 0, cams = "";
+        var marker = document.querySelector("a-marker");
+        marker.addEventListener("markerFound", function () { found++; });
+        marker.addEventListener("markerLost", function () { lost++; });
+        setInterval(function () {
+          var v = document.querySelector("video");
+          var t = v && v.srcObject && v.srcObject.getVideoTracks()[0];
+          var s = t ? t.getSettings() : {};
+          var c = t && t.getCapabilities ? t.getCapabilities() : {};
+          if (t && !cams) {
+            cams = "...";
+            navigator.mediaDevices.enumerateDevices().then(function (d) {
+              cams = d.filter(function (x) { return x.kind === "videoinput"; })
+                .map(function (x, i) { return i + ": " + x.label; }).join("\n");
+            });
+          }
+          var vp = window.visualViewport;
+          box.style.transformOrigin = "0 0";
+          box.style.transform = vp ? "scale(" + 1 / vp.scale + ")" : "";
+          box.textContent =
+            "screen " + screen.width + "x" + screen.height + " dpr " + devicePixelRatio +
+            "\ninner " + innerWidth + "x" + innerHeight + (vp ? " vv-scale " + vp.scale.toFixed(2) : "") +
+            "\nvideo " + (v ? v.videoWidth + "x" + v.videoHeight : "none") +
+            " css " + (v ? v.style.width + " x " + v.style.height : "") +
+            "\ntrack " + s.width + "x" + s.height + " @" + s.frameRate + " zoom " + s.zoom +
+            "\ncaps w " + (c.width ? c.width.max : "?") + " h " + (c.height ? c.height.max : "?") +
+            " zoom " + (c.zoom ? c.zoom.min + "-" + c.zoom.max : "?") +
+            "\nusing: " + (t ? t.label : "") +
+            "\nmarker found " + found + " lost " + lost + " visible " + marker.object3D.visible +
+            "\ncameras:\n" + cams;
+        }, 500);
+      }
+    </script>
   </body>
 </html>
