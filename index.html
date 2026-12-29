@@ -88,6 +88,7 @@
         url="assets/marker.patt"
         raycaster="objects: .clickable"
         emitevents="true"
+        min-confidence="0.5"
         smooth="true"
         smooth-count="5"
         smooth-tolerance="0.01"
@@ -106,6 +107,27 @@
 
       <a-entity camera></a-entity>
     </a-scene>
+
+    <script>
+      // The tracker splits black from white at one fixed brightness level
+      // (100 of 255). A faded or brightly lit marker has "black" above that
+      // and is missed. While the marker is not detected, step through a few
+      // levels; once it is found, stay on the level that worked.
+      (function () {
+        var levels = [100, 130, 160, 70];
+        var index = 0;
+        var marker = document.querySelector("a-marker");
+        setInterval(function () {
+          var arjs = document.querySelector("a-scene").systems.arjs;
+          var context = arjs && arjs._arSession && arjs._arSession.arContext;
+          var controller = context && context.arController;
+          if (!controller || !controller.setThreshold || marker.object3D.visible) return;
+          index = (index + 1) % levels.length;
+          controller.setThreshold(levels[index]);
+          window.arThreshold = levels[index];
+        }, 400);
+      })();
+    </script>
 
     <script>
       // Add ?debug=1 to the URL to show camera details on screen.
@@ -143,6 +165,7 @@
             "\ncaps w " + (c.width ? c.width.max : "?") + " h " + (c.height ? c.height.max : "?") +
             " zoom " + (c.zoom ? c.zoom.min + "-" + c.zoom.max : "?") +
             "\nusing: " + (t ? t.label : "") +
+            "\nthreshold " + (window.arThreshold || 100) +
             "\nmarker found " + found + " lost " + lost + " visible " + marker.object3D.visible +
             "\ncameras:\n" + cams;
         }, 500);
