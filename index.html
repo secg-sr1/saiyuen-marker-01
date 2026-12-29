@@ -111,37 +111,54 @@
     <script>
       // The tracker splits black from white at one fixed brightness level
       // (100 of 255). A faded or brightly lit marker has "black" above that
-      // and is missed. While the marker is not detected, step through a few
-      // levels; once it is found, stay on the level that worked. A brief
-      // dropout does not restart the search: only step after a full second
-      // without the marker.
+      // and is missed, and the level that works shifts with the camera's
+      // exposure. While the marker is not detected, step quickly through a
+      // spread of levels; once it is found, stay on the level that worked.
+      // Short dropouts are hidden by keeping the model drawn at its last
+      // position for a moment.
       (function () {
-        var levels = [100, 130, 160, 70];
+        var levels = [100, 160, 190, 130, 70];
+        var SEARCH_AFTER_MS = 400;
+        var HOLD_MS = 800;
         var index = 0;
+        var scene = document.querySelector("a-scene");
         var marker = document.querySelector("a-marker");
         var lastSeen = 0;
-        setInterval(function () {
-          if (marker.object3D.visible) lastSeen = Date.now();
-        }, 50);
-        setInterval(function () {
-          var arjs = document.querySelector("a-scene").systems.arjs;
+        var controller = null;
+
+        function setup() {
+          var arjs = scene.systems && scene.systems.arjs;
           var context = arjs && arjs._arSession && arjs._arSession.arContext;
-          var controller = context && context.arController;
-          if (!controller || !controller.setThreshold) return;
-          if (!window.arDetects && controller.process) {
-            // count detection passes for the ?debug=1 readout
-            window.arDetects = 1;
-            var process = controller.process.bind(controller);
-            controller.process = function () {
-              window.arDetects++;
-              return process.apply(null, arguments);
-            };
-          }
-          if (marker.object3D.visible || Date.now() - lastSeen < 1000) return;
+          var found = context && context.arController;
+          if (!found || !found.setThreshold || !scene.renderer) return;
+          controller = found;
+          // count detection passes for the ?debug=1 readout
+          var process = controller.process.bind(controller);
+          controller.process = function () {
+            window.arDetects = (window.arDetects || 0) + 1;
+            return process.apply(null, arguments);
+          };
+          // AR.js hides the marker on every frame without a detection.
+          // Draw it anyway for HOLD_MS after it was last really seen.
+          var renderer = scene.renderer;
+          var render = renderer.render.bind(renderer);
+          renderer.render = function () {
+            var object = marker.object3D;
+            if (object.visible) lastSeen = Date.now();
+            var hold = !object.visible && Date.now() - lastSeen < HOLD_MS;
+            if (hold) object.visible = true;
+            render.apply(null, arguments);
+            if (hold) object.visible = false;
+          };
+        }
+
+        setInterval(function () {
+          if (!controller) return setup();
+          if (marker.object3D.visible || Date.now() - lastSeen < SEARCH_AFTER_MS) return;
           index = (index + 1) % levels.length;
           controller.setThreshold(levels[index]);
           window.arThreshold = levels[index];
-        }, 400);
+        }, 150);
       })();
     </script>
 
