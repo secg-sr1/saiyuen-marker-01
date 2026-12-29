@@ -88,7 +88,7 @@
         url="assets/marker.patt"
         raycaster="objects: .clickable"
         emitevents="true"
-        min-confidence="0.5"
+        min-confidence="0.45"
         smooth="true"
         smooth-count="5"
         smooth-tolerance="0.01"
@@ -112,17 +112,24 @@
       // The tracker splits black from white at one fixed brightness level
       // (100 of 255). A faded or brightly lit marker has "black" above that
       // and is missed, and the level that works shifts with the camera's
-      // exposure. While the marker is not detected, step quickly through a
-      // spread of levels; once it is found, stay on the level that worked.
+      // exposure. After a few missed frames, try a different level on every
+      // frame until the marker is found, then stay on the level that worked.
       // Short dropouts are hidden by keeping the model drawn at its last
       // position for a moment.
       (function () {
         var levels = [100, 160, 190, 130, 70];
-        var SEARCH_AFTER_MS = 400;
+        var MISSES_BEFORE_SEARCH = 3;
         var HOLD_MS = 800;
-        var index = 0;
         var scene = document.querySelector("a-scene");
         var marker = document.querySelector("a-marker");
+        var minConfidence = parseFloat(marker.getAttribute("min-confidence")) || 0.6;
+        var stats = (window.arStats = {
+          frames: 0, hits: 0, squares: 0, bestCf: -1, processMs: 0,
+          renders: 0, held: 0, renderMs: 0, threshold: levels[0],
+        });
+        var index = 0;
+        var misses = 0;
+        var hit = false;
         var lastSeen = 0;
         var controller = null;
 
@@ -132,12 +139,30 @@
           var found = context && context.arController;
           if (!found || !found.setThreshold || !scene.renderer) return;
           controller = found;
-          // count detection passes for the ?debug=1 readout
+
+          controller.addEventListener("getMarker", function (event) {
+            var m = event.data.marker;
+            stats.squares++;
+            if (m.cfPatt > stats.bestCf) stats.bestCf = m.cfPatt;
+            if (m.idPatt >= 0 && m.cfPatt >= minConfidence) hit = true;
+          });
+
           var process = controller.process.bind(controller);
           controller.process = function () {
-            window.arDetects = (window.arDetects || 0) + 1;
-            return process.apply(null, arguments);
+            if (misses >= MISSES_BEFORE_SEARCH) {
+              index = (index + 1) % levels.length;
+              controller.setThreshold(levels[index]);
+              stats.threshold = levels[index];
+            }
+            hit = false;
+            var start = performance.now();
+            var result = process.apply(null, arguments);
+            stats.processMs += performance.now() - start;
+            stats.frames++;
+            if (hit) { stats.hits++; misses = 0; } else { misses++; }
+            return result;
           };
+
           // AR.js hides the marker on every frame without a detection.
           // Draw it anyway for HOLD_MS after it was last really seen.
           var renderer = scene.renderer;
@@ -146,69 +171,115 @@
             var object = marker.object3D;
             if (object.visible) lastSeen = Date.now();
             var hold = !object.visible && Date.now() - lastSeen < HOLD_MS;
-            if (hold) object.visible = true;
+            if (hold) { object.visible = true; stats.held++; }
+            var start = performance.now();
             render.apply(null, arguments);
+            stats.renderMs += performance.now() - start;
+            stats.renders++;
             if (hold) object.visible = false;
           };
         }
 
-        setInterval(function () {
-          if (!controller) return setup();
-          if (marker.object3D.visible || Date.now() - lastSeen < SEARCH_AFTER_MS) return;
-          index = (index + 1) % levels.length;
-          controller.setThreshold(levels[index]);
-          window.arThreshold = levels[index];
-        }, 150);
+        var timer = setInterval(function () {
+          if (controller) return clearInterval(timer);
+          setup();
+        }, 200);
       })();
     </script>
 
     <script>
-      // Add ?debug=1 to the URL to show camera details on screen.
-      if (/[?&]debug=1/.test(location.search)) {
-        var box = document.createElement("pre");
-        box.style.cssText =
-          "position:fixed;left:0;top:0;z-index:99999;margin:0;padding:6px;max-width:100vw;" +
-          "font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.7);white-space:pre-wrap;pointer-events:none";
-        document.body.appendChild(box);
-        var found = 0, lost = 0, cams = "";
-        var frames = 0, fps = 0, detects = 0, lastDetects = 0;
-        (function count() { frames++; requestAnimationFrame(count); })();
-        setInterval(function () {
-          fps = frames; frames = 0;
-          detects = (window.arDetects || 0) - lastDetects; lastDetects = window.arDetects || 0;
-        }, 1000);
+      // Diagnostics. ?debug=1 shows them on screen. On vercel.app preview
+      // links they are also posted to /api/t so they can be read from the
+      // deployment logs; the production domain sends nothing.
+      (function () {
+        var show = /[?&]debug=1/.test(location.search);
+        var report = /\.vercel\.app$/.test(location.hostname);
+        if (!show && !report) return;
+
+        var scene = document.querySelector("a-scene");
         var marker = document.querySelector("a-marker");
+        var model = document.querySelector("[gltf-model]");
+        var session = Math.random().toString(36).slice(2, 8);
+        var found = 0, lost = 0, modelState = "loading", errors = [], cams = "";
+        var frames = 0, last = {};
         marker.addEventListener("markerFound", function () { found++; });
         marker.addEventListener("markerLost", function () { lost++; });
+        model.addEventListener("model-loaded", function () { modelState = "loaded"; });
+        model.addEventListener("model-error", function () { modelState = "error"; });
+        window.addEventListener("error", function (e) {
+          errors.push(String(e.message).slice(0, 120));
+        });
+        window.addEventListener("unhandledrejection", function (e) {
+          errors.push("rejection: " + String(e.reason && e.reason.message || e.reason).slice(0, 120));
+        });
+        document.addEventListener("webglcontextlost", function () { errors.push("webgl context lost"); }, true);
+        (function count() { frames++; requestAnimationFrame(count); })();
+
+        var box = null;
+        if (show) {
+          box = document.createElement("pre");
+          box.style.cssText =
+            "position:fixed;left:0;top:0;z-index:99999;margin:0;padding:6px;max-width:100vw;" +
+            "font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.7);white-space:pre-wrap;" +
+            "pointer-events:none;transform-origin:0 0";
+          document.body.appendChild(box);
+        }
+
+        var n = 0;
         setInterval(function () {
+          var st = window.arStats || {};
+          var d = {};
+          ["frames", "hits", "squares", "processMs", "renders", "held", "renderMs"].forEach(function (k) {
+            d[k] = (st[k] || 0) - (last[k] || 0);
+            last[k] = st[k] || 0;
+          });
           var v = document.querySelector("video");
           var t = v && v.srcObject && v.srcObject.getVideoTracks()[0];
           var s = t ? t.getSettings() : {};
-          var c = t && t.getCapabilities ? t.getCapabilities() : {};
+          var c = scene.canvas;
+          var info = scene.renderer && scene.renderer.info.render;
           if (t && !cams) {
             cams = "...";
-            navigator.mediaDevices.enumerateDevices().then(function (d) {
-              cams = d.filter(function (x) { return x.kind === "videoinput"; })
-                .map(function (x, i) { return i + ": " + x.label; }).join("\n");
+            navigator.mediaDevices.enumerateDevices().then(function (list) {
+              cams = list.filter(function (x) { return x.kind === "videoinput"; })
+                .map(function (x) { return x.label; }).join(" | ");
             });
           }
-          var vp = window.visualViewport;
-          box.style.transformOrigin = "0 0";
-          box.style.transform = vp ? "scale(" + 1 / vp.scale + ")" : "";
-          box.textContent =
-            "screen " + screen.width + "x" + screen.height + " dpr " + devicePixelRatio +
-            "\ninner " + innerWidth + "x" + innerHeight + (vp ? " vv-scale " + vp.scale.toFixed(2) : "") +
-            "\nvideo " + (v ? v.videoWidth + "x" + v.videoHeight : "none") +
-            " css " + (v ? v.style.width + " x " + v.style.height : "") +
-            "\ntrack " + s.width + "x" + s.height + " @" + s.frameRate + " zoom " + s.zoom +
-            "\ncaps w " + (c.width ? c.width.max : "?") + " h " + (c.height ? c.height.max : "?") +
-            " zoom " + (c.zoom ? c.zoom.min + "-" + c.zoom.max : "?") +
-            "\nusing: " + (t ? t.label : "") +
-            "\nthreshold " + (window.arThreshold || 100) + " fps " + fps + " detect/s " + detects +
-            "\nmarker found " + found + " lost " + lost + " visible " + marker.object3D.visible +
-            "\ncameras:\n" + cams;
-        }, 500);
-      }
+          var data = {
+            id: session, n: n++,
+            fps: frames / 2, detect: d.frames / 2, hits: d.hits, squares: d.squares,
+            bestCf: +(st.bestCf || -1).toFixed(2), thr: st.threshold,
+            procMs: d.frames ? +(d.processMs / d.frames).toFixed(1) : 0,
+            renderMs: d.renders ? +(d.renderMs / d.renders).toFixed(1) : 0,
+            held: d.held, visible: marker.object3D.visible, found: found, lost: lost,
+            model: modelState, tris: info ? info.triangles : 0, calls: info ? info.calls : 0,
+            video: v ? v.videoWidth + "x" + v.videoHeight : "none",
+            track: s.width + "x" + s.height + "@" + s.frameRate,
+            canvas: c ? c.width + "x" + c.height : "none",
+            inner: innerWidth + "x" + innerHeight, screen: screen.width + "x" + screen.height,
+            dpr: devicePixelRatio, errors: errors.slice(-3),
+          };
+          frames = 0;
+          st.bestCf = -1;
+          if (n === 1 || n % 10 === 0) { data.ua = navigator.userAgent; data.cams = cams; }
+          if (box) {
+            var vp = window.visualViewport;
+            box.style.transform = vp ? "scale(" + 1 / vp.scale + ")" : "";
+            box.textContent =
+              "video " + data.video + " canvas " + data.canvas + " inner " + data.inner +
+              "\nfps " + data.fps + " detect/s " + data.detect + " hits " + data.hits + "/" + d.frames +
+              "\nprocess " + data.procMs + "ms render " + data.renderMs + "ms tris " + data.tris +
+              "\nthreshold " + data.thr + " bestCf " + data.bestCf + " squares " + data.squares +
+              "\nmarker found " + found + " lost " + lost + " visible " + data.visible + " held " + data.held +
+              "\nmodel " + modelState + (errors.length ? "\nerrors " + errors.slice(-2).join("; ") : "");
+          }
+          if (report && !document.hidden) {
+            try {
+              navigator.sendBeacon("/api/t", JSON.stringify(data));
+            } catch (e) {}
+          }
+        }, 2000);
+      })();
     </script>
   </body>
 </html>
