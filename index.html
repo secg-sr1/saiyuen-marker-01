@@ -70,7 +70,7 @@
       vr-mode-ui="enabled: false"
       loading-screen="enabled: false"
       renderer="logarithmicDepthBuffer: true; antialias: true;"
-      arjs="trackingMethod: best; sourceType: webcam; debugUIEnabled: false; sourceWidth: 1280; sourceHeight: 960; canvasWidth: 640; canvasHeight: 480; maxDetectionRate: 30;"
+      arjs="trackingMethod: best; sourceType: webcam; debugUIEnabled: false; sourceWidth: 1280; sourceHeight: 960; canvasWidth: 480; canvasHeight: 360; maxDetectionRate: 30;"
       gesture-detector
       id="scene"
     >
@@ -112,16 +112,32 @@
       // The tracker splits black from white at one fixed brightness level
       // (100 of 255). A faded or brightly lit marker has "black" above that
       // and is missed. While the marker is not detected, step through a few
-      // levels; once it is found, stay on the level that worked.
+      // levels; once it is found, stay on the level that worked. A brief
+      // dropout does not restart the search: only step after a full second
+      // without the marker.
       (function () {
         var levels = [100, 130, 160, 70];
         var index = 0;
         var marker = document.querySelector("a-marker");
+        var lastSeen = 0;
+        setInterval(function () {
+          if (marker.object3D.visible) lastSeen = Date.now();
+        }, 50);
         setInterval(function () {
           var arjs = document.querySelector("a-scene").systems.arjs;
           var context = arjs && arjs._arSession && arjs._arSession.arContext;
           var controller = context && context.arController;
-          if (!controller || !controller.setThreshold || marker.object3D.visible) return;
+          if (!controller || !controller.setThreshold) return;
+          if (!window.arDetects && controller.process) {
+            // count detection passes for the ?debug=1 readout
+            window.arDetects = 1;
+            var process = controller.process.bind(controller);
+            controller.process = function () {
+              window.arDetects++;
+              return process.apply(null, arguments);
+            };
+          }
+          if (marker.object3D.visible || Date.now() - lastSeen < 1000) return;
           index = (index + 1) % levels.length;
           controller.setThreshold(levels[index]);
           window.arThreshold = levels[index];
@@ -138,6 +154,12 @@
           "font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.7);white-space:pre-wrap;pointer-events:none";
         document.body.appendChild(box);
         var found = 0, lost = 0, cams = "";
+        var frames = 0, fps = 0, detects = 0, lastDetects = 0;
+        (function count() { frames++; requestAnimationFrame(count); })();
+        setInterval(function () {
+          fps = frames; frames = 0;
+          detects = (window.arDetects || 0) - lastDetects; lastDetects = window.arDetects || 0;
+        }, 1000);
         var marker = document.querySelector("a-marker");
         marker.addEventListener("markerFound", function () { found++; });
         marker.addEventListener("markerLost", function () { lost++; });
@@ -165,7 +187,7 @@
             "\ncaps w " + (c.width ? c.width.max : "?") + " h " + (c.height ? c.height.max : "?") +
             " zoom " + (c.zoom ? c.zoom.min + "-" + c.zoom.max : "?") +
             "\nusing: " + (t ? t.label : "") +
-            "\nthreshold " + (window.arThreshold || 100) +
+            "\nthreshold " + (window.arThreshold || 100) + " fps " + fps + " detect/s " + detects +
             "\nmarker found " + found + " lost " + lost + " visible " + marker.object3D.visible +
             "\ncameras:\n" + cams;
         }, 500);
