@@ -204,19 +204,14 @@
     </script>
 
     <script>
-      // Diagnostics. ?debug=1 shows them on screen. On vercel.app preview
-      // links they are also posted to /api/t so they can be read from the
-      // deployment logs; the production domain sends nothing.
+      // Diagnostics, shown on screen only when the link has ?debug=1.
       (function () {
-        var show = /[?&]debug=1/.test(location.search);
-        var report = /\.vercel\.app$/.test(location.hostname);
-        if (!show && !report) return;
+        if (!/[?&]debug=1/.test(location.search)) return;
 
         var scene = document.querySelector("a-scene");
         var marker = document.querySelector("a-marker");
         var model = document.querySelector("[gltf-model]");
-        var session = Math.random().toString(36).slice(2, 8);
-        var found = 0, lost = 0, modelState = "loading", errors = [], cams = "";
+        var found = 0, lost = 0, modelState = "loading", errors = [];
         var frames = 0, last = {};
         marker.addEventListener("markerFound", function () { found++; });
         marker.addEventListener("markerLost", function () { lost++; });
@@ -231,17 +226,13 @@
         document.addEventListener("webglcontextlost", function () { errors.push("webgl context lost"); }, true);
         (function count() { frames++; requestAnimationFrame(count); })();
 
-        var box = null;
-        if (show) {
-          box = document.createElement("pre");
-          box.style.cssText =
-            "position:fixed;left:0;top:0;z-index:99999;margin:0;padding:6px;max-width:100vw;" +
-            "font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.7);white-space:pre-wrap;" +
-            "pointer-events:none;transform-origin:0 0";
-          document.body.appendChild(box);
-        }
+        var box = document.createElement("pre");
+        box.style.cssText =
+          "position:fixed;left:0;top:0;z-index:99999;margin:0;padding:6px;max-width:100vw;" +
+          "font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.7);white-space:pre-wrap;" +
+          "pointer-events:none;transform-origin:0 0";
+        document.body.appendChild(box);
 
-        var n = 0;
         setInterval(function () {
           var st = window.arStats || {};
           var d = {};
@@ -254,15 +245,7 @@
           var s = t ? t.getSettings() : {};
           var c = scene.canvas;
           var info = scene.renderer && scene.renderer.info.render;
-          if (t && !cams) {
-            cams = "...";
-            navigator.mediaDevices.enumerateDevices().then(function (list) {
-              cams = list.filter(function (x) { return x.kind === "videoinput"; })
-                .map(function (x) { return x.label; }).join(" | ");
-            });
-          }
           var data = {
-            id: session, n: n++,
             fps: frames / 2, detect: d.frames / 2, hits: d.hits, squares: d.squares,
             bestCf: +(st.bestCf || -1).toFixed(2), thr: st.threshold,
             procMs: d.frames ? +(d.processMs / d.frames).toFixed(1) : 0,
@@ -277,7 +260,6 @@
           };
           frames = 0;
           st.bestCf = -1;
-          if (n === 1 || n % 10 === 0) { data.ua = navigator.userAgent; data.cams = cams; }
           if (box) {
             var vp = window.visualViewport;
             box.style.transform = vp ? "scale(" + 1 / vp.scale + ")" : "";
@@ -288,11 +270,6 @@
               "\nthreshold " + data.thr + " bestCf " + data.bestCf + " squares " + data.squares +
               "\nmarker found " + found + " lost " + lost + " visible " + data.visible + " held " + data.held +
               "\nmodel " + modelState + (errors.length ? "\nerrors " + errors.slice(-2).join("; ") : "");
-          }
-          if (report && !document.hidden) {
-            try {
-              navigator.sendBeacon("/api/t", JSON.stringify(data));
-            } catch (e) {}
           }
         }, 2000);
       })();
