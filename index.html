@@ -166,6 +166,22 @@
           // AR.js hides the marker on every frame without a detection.
           // Draw it anyway for HOLD_MS after it was last really seen.
           var renderer = scene.renderer;
+
+          // AR.js stretches the page to several times the screen size and the
+          // embedded canvas follows it at full device pixel ratio, which gives
+          // a drawing buffer far larger than the screen. Cap its longest side.
+          var MAX_CANVAS_SIDE = 2048;
+          var setSize = renderer.setSize.bind(renderer);
+          var sizing = false;
+          renderer.setSize = function (w, h, updateStyle) {
+            if (sizing) return setSize(w, h, updateStyle);
+            sizing = true;
+            var dpr = window.devicePixelRatio || 1;
+            renderer.setPixelRatio(Math.min(dpr, MAX_CANVAS_SIDE / Math.max(w, h, 1)));
+            sizing = false;
+            return setSize(w, h, updateStyle);
+          };
+          if (scene.resize) scene.resize();
           var render = renderer.render.bind(renderer);
           renderer.render = function () {
             var object = marker.object3D;
