@@ -5,7 +5,60 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 
     <script src="https://aframe.io/releases/1.0.4/aframe.min.js"></script>
-    <script src="https://raw.githack.com/AR-js-org/AR.js/master/aframe/build/aframe-ar.js"></script>
+    <script>
+      // Phones rotate camera frames to match how the device is held. AR.js
+      // always asks for a landscape size, so in portrait the browser crops
+      // the frame to fit and the picture looks zoomed in. Re-request the
+      // size with width/height swapped whenever frame and screen disagree.
+      (function () {
+        var md = navigator.mediaDevices;
+        if (!md || !md.getUserMedia) return;
+        var original = md.getUserMedia.bind(md);
+        var ideal = function (v) { return v && typeof v === "object" ? v.ideal : v; };
+        var screenIsPortrait = function () { return screen.height > screen.width; };
+
+        function matchOrientation(track, long, short) {
+          if (!track || !track.applyConstraints || !long || !short) return Promise.resolve();
+          var s = track.getSettings();
+          var portrait = screenIsPortrait();
+          var frameIsPortrait = s.height > s.width;
+          if (s.width !== s.height && frameIsPortrait === portrait) return Promise.resolve();
+          var apply = function (w, h) {
+            return track.applyConstraints({ width: { ideal: w }, height: { ideal: h } });
+          };
+          return apply(portrait ? short : long, portrait ? long : short)
+            .then(function () {
+              // Camera cannot deliver that shape: go back to what we had.
+              var r = track.getSettings();
+              if (r.height > r.width !== portrait) return apply(s.width, s.height);
+            })
+            .catch(function () {});
+        }
+
+        md.getUserMedia = function (constraints) {
+          return original(constraints).then(function (stream) {
+            var video = constraints && constraints.video;
+            var w = video && ideal(video.width);
+            var h = video && ideal(video.height);
+            var track = stream.getVideoTracks()[0];
+            if (!w || !h) return stream;
+            var long = Math.max(w, h);
+            var short = Math.min(w, h);
+            window.addEventListener("orientationchange", function () {
+              setTimeout(function () {
+                matchOrientation(track, long, short).then(function () {
+                  window.dispatchEvent(new Event("resize"));
+                });
+              }, 300);
+            });
+            return matchOrientation(track, long, short).then(function () {
+              return stream;
+            });
+          });
+        };
+      })();
+    </script>
+    <script src="https://raw.githack.com/AR-js-org/AR.js/3.4.8/aframe/build/aframe-ar.js"></script>
     <script src="https://raw.githack.com/donmccurdy/aframe-extras/master/dist/aframe-extras.loaders.min.js"></script>
     <script src="https://raw.githack.com/AR-js-org/studio-backend/master/src/modules/marker/tools/gesture-detector.js"></script>
     <script src="https://raw.githack.com/AR-js-org/studio-backend/master/src/modules/marker/tools/gesture-handler.js"></script>
@@ -16,8 +69,8 @@
       embedded
       vr-mode-ui="enabled: false"
       loading-screen="enabled: false"
-      renderer="logarithmicDepthBuffer: true;"
-      arjs="trackingMethod: best; sourceType: webcam; debugUIEnabled: false;"
+      renderer="logarithmicDepthBuffer: true; antialias: true;"
+      arjs="trackingMethod: best; sourceType: webcam; debugUIEnabled: false; sourceWidth: 1280; sourceHeight: 960; canvasWidth: 480; canvasHeight: 360; maxDetectionRate: 30;"
       gesture-detector
       id="scene"
     >
@@ -35,6 +88,11 @@
         url="assets/marker.patt"
         raycaster="objects: .clickable"
         emitevents="true"
+        min-confidence="0.45"
+        smooth="true"
+        smooth-count="5"
+        smooth-tolerance="0.01"
+        smooth-threshold="2"
         cursor="fuse: false; rayOrigin: mouse;"
       >
         <a-entity
@@ -49,5 +107,172 @@
 
       <a-entity camera></a-entity>
     </a-scene>
+
+    <script>
+      // The tracker splits black from white at one fixed brightness level
+      // (100 of 255). A faded or brightly lit marker has "black" above that
+      // and is missed, and the level that works shifts with the camera's
+      // exposure. After a few missed frames, try a different level on every
+      // frame until the marker is found, then stay on the level that worked.
+      // Short dropouts are hidden by keeping the model drawn at its last
+      // position for a moment.
+      (function () {
+        var levels = [100, 160, 190, 130, 70];
+        var MISSES_BEFORE_SEARCH = 3;
+        var HOLD_MS = 800;
+        var scene = document.querySelector("a-scene");
+        var marker = document.querySelector("a-marker");
+        var minConfidence = parseFloat(marker.getAttribute("min-confidence")) || 0.6;
+        var stats = (window.arStats = {
+          frames: 0, hits: 0, squares: 0, bestCf: -1, processMs: 0,
+          renders: 0, held: 0, renderMs: 0, threshold: levels[0],
+        });
+        var index = 0;
+        var misses = 0;
+        var hit = false;
+        var lastSeen = 0;
+        var controller = null;
+
+        function setup() {
+          var arjs = scene.systems && scene.systems.arjs;
+          var context = arjs && arjs._arSession && arjs._arSession.arContext;
+          var found = context && context.arController;
+          if (!found || !found.setThreshold || !scene.renderer) return;
+          controller = found;
+
+          controller.addEventListener("getMarker", function (event) {
+            var m = event.data.marker;
+            stats.squares++;
+            if (m.cfPatt > stats.bestCf) stats.bestCf = m.cfPatt;
+            if (m.idPatt >= 0 && m.cfPatt >= minConfidence) hit = true;
+          });
+
+          var process = controller.process.bind(controller);
+          controller.process = function () {
+            if (misses >= MISSES_BEFORE_SEARCH) {
+              index = (index + 1) % levels.length;
+              controller.setThreshold(levels[index]);
+              stats.threshold = levels[index];
+            }
+            hit = false;
+            var start = performance.now();
+            var result = process.apply(null, arguments);
+            stats.processMs += performance.now() - start;
+            stats.frames++;
+            if (hit) { stats.hits++; misses = 0; } else { misses++; }
+            return result;
+          };
+
+          // AR.js hides the marker on every frame without a detection.
+          // Draw it anyway for HOLD_MS after it was last really seen.
+          var renderer = scene.renderer;
+
+          // AR.js stretches the page to several times the screen size and the
+          // embedded canvas follows it at full device pixel ratio, which gives
+          // a drawing buffer far larger than the screen. Cap its longest side.
+          var MAX_CANVAS_SIDE = 2048;
+          var setSize = renderer.setSize.bind(renderer);
+          var sizing = false;
+          renderer.setSize = function (w, h, updateStyle) {
+            if (sizing) return setSize(w, h, updateStyle);
+            sizing = true;
+            var dpr = window.devicePixelRatio || 1;
+            renderer.setPixelRatio(Math.min(dpr, MAX_CANVAS_SIDE / Math.max(w, h, 1)));
+            sizing = false;
+            return setSize(w, h, updateStyle);
+          };
+          if (scene.resize) scene.resize();
+          var render = renderer.render.bind(renderer);
+          renderer.render = function () {
+            var object = marker.object3D;
+            if (object.visible) lastSeen = Date.now();
+            var hold = !object.visible && Date.now() - lastSeen < HOLD_MS;
+            if (hold) { object.visible = true; stats.held++; }
+            var start = performance.now();
+            render.apply(null, arguments);
+            stats.renderMs += performance.now() - start;
+            stats.renders++;
+            if (hold) object.visible = false;
+          };
+        }
+
+        var timer = setInterval(function () {
+          if (controller) return clearInterval(timer);
+          setup();
+        }, 200);
+      })();
+    </script>
+
+    <script>
+      // Diagnostics, shown on screen only when the link has ?debug=1.
+      (function () {
+        if (!/[?&]debug=1/.test(location.search)) return;
+
+        var scene = document.querySelector("a-scene");
+        var marker = document.querySelector("a-marker");
+        var model = document.querySelector("[gltf-model]");
+        var found = 0, lost = 0, modelState = "loading", errors = [];
+        var frames = 0, last = {};
+        marker.addEventListener("markerFound", function () { found++; });
+        marker.addEventListener("markerLost", function () { lost++; });
+        model.addEventListener("model-loaded", function () { modelState = "loaded"; });
+        model.addEventListener("model-error", function () { modelState = "error"; });
+        window.addEventListener("error", function (e) {
+          errors.push(String(e.message).slice(0, 120));
+        });
+        window.addEventListener("unhandledrejection", function (e) {
+          errors.push("rejection: " + String(e.reason && e.reason.message || e.reason).slice(0, 120));
+        });
+        document.addEventListener("webglcontextlost", function () { errors.push("webgl context lost"); }, true);
+        (function count() { frames++; requestAnimationFrame(count); })();
+
+        var box = document.createElement("pre");
+        box.style.cssText =
+          "position:fixed;left:0;top:0;z-index:99999;margin:0;padding:6px;max-width:100vw;" +
+          "font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.7);white-space:pre-wrap;" +
+          "pointer-events:none;transform-origin:0 0";
+        document.body.appendChild(box);
+
+        setInterval(function () {
+          var st = window.arStats || {};
+          var d = {};
+          ["frames", "hits", "squares", "processMs", "renders", "held", "renderMs"].forEach(function (k) {
+            d[k] = (st[k] || 0) - (last[k] || 0);
+            last[k] = st[k] || 0;
+          });
+          var v = document.querySelector("video");
+          var t = v && v.srcObject && v.srcObject.getVideoTracks()[0];
+          var s = t ? t.getSettings() : {};
+          var c = scene.canvas;
+          var info = scene.renderer && scene.renderer.info.render;
+          var data = {
+            fps: frames / 2, detect: d.frames / 2, hits: d.hits, squares: d.squares,
+            bestCf: +(st.bestCf || -1).toFixed(2), thr: st.threshold,
+            procMs: d.frames ? +(d.processMs / d.frames).toFixed(1) : 0,
+            renderMs: d.renders ? +(d.renderMs / d.renders).toFixed(1) : 0,
+            held: d.held, visible: marker.object3D.visible, found: found, lost: lost,
+            model: modelState, tris: info ? info.triangles : 0, calls: info ? info.calls : 0,
+            video: v ? v.videoWidth + "x" + v.videoHeight : "none",
+            track: s.width + "x" + s.height + "@" + s.frameRate,
+            canvas: c ? c.width + "x" + c.height : "none",
+            inner: innerWidth + "x" + innerHeight, screen: screen.width + "x" + screen.height,
+            dpr: devicePixelRatio, errors: errors.slice(-3),
+          };
+          frames = 0;
+          st.bestCf = -1;
+          if (box) {
+            var vp = window.visualViewport;
+            box.style.transform = vp ? "scale(" + 1 / vp.scale + ")" : "";
+            box.textContent =
+              "video " + data.video + " canvas " + data.canvas + " inner " + data.inner +
+              "\nfps " + data.fps + " detect/s " + data.detect + " hits " + data.hits + "/" + d.frames +
+              "\nprocess " + data.procMs + "ms render " + data.renderMs + "ms tris " + data.tris +
+              "\nthreshold " + data.thr + " bestCf " + data.bestCf + " squares " + data.squares +
+              "\nmarker found " + found + " lost " + lost + " visible " + data.visible + " held " + data.held +
+              "\nmodel " + modelState + (errors.length ? "\nerrors " + errors.slice(-2).join("; ") : "");
+          }
+        }, 2000);
+      })();
+    </script>
   </body>
 </html>
